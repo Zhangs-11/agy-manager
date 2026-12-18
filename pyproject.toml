@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-manager"
+version = "1.0.0"
+description = "Terminal multi-account manager for Antigravity CLI (agy), Codex CLI, and Claude Code with Fernet encryption and SSH sync"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Zhangs-11" }]
+dependencies = [
+    "cryptography>=41",
+]
+keywords = [
+    "antigravity",
+    "agy",
+    "codex",
+    "claude-code",
+    "multi-account",
+    "cli",
+    "ssh",
+    "oauth",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/Zhangs-11/agy-manager"
+Repository = "https://github.com/Zhangs-11/agy-manager"
+Issues = "https://github.com/Zhangs-11/agy-manager/issues"
+
+[project.scripts]
+agy-manager = "manager:main"
+
+[tool.setuptools]
+py-modules = ["manager"]
