@@ -55,6 +55,29 @@ class AgyManagerIsolatedTests(unittest.TestCase):
         for sub in ("install", "uninstall", "list", "login", "save", "switch", "status", "usage", "run", "remove", "deploy", "sync"):
             self.assertIn(sub, text)
 
+    def test_desktop_sync_requires_explicit_permissions(self) -> None:
+        base = ("desktop-sync", "localhost", "--hostname", os.uname().nodename,
+                "--user", str(os.getuid()), "--home", str(self.home))
+        for flags, message in (
+            (("--interrupt",), "--interrupt 需要 --apply"),
+            (("--apply", "--resume"), "--resume 需要 --interrupt"),
+            (("--timer-session", "invalid"), "UUID"),
+        ):
+            with self.subTest(flags=flags):
+                result = _run_manager(self.home, *base, *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr.decode())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_desktop_sync_is_read_only_by_default(self) -> None:
+        from manager import build_parser
+
+        args = build_parser().parse_args([
+            "desktop-sync", "localhost", "--hostname", os.uname().nodename,
+            "--user", str(os.getuid()), "--home", str(self.home),
+        ])
+        self.assertFalse(any((args.apply, args.interrupt, args.resume, args.watch)))
+
     def test_install_upgrade_uninstall_and_purge_lifecycle(self) -> None:
         env = os.environ.copy()
         env["HOME"] = str(self.home)

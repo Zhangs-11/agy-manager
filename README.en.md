@@ -101,6 +101,18 @@ agy-run
 
 If your SSH login `$HOME` differs from the actual directory used by `agy`, pass `--home /absolute/path` to both `deploy` and `sync`.
 
+## Optional AGY desktop sync
+
+Run on a Mac with Cockpit Tools and AGY Desktop connected to a signed-in Linux Remote SSH Hub using file storage and Python 3.9+. Confirm the SSH alias, hostname, username and home directory first. This command uses internal AGY interfaces and checks the running accounts once by default.
+
+```sh
+agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/alice
+```
+
+Add `--apply` to change the remote desktop login when idle, restarting the Hub if needed. Add `--watch` to poll in the foreground every 30 seconds, retry failures and recheck every five minutes. Stop with Ctrl+C. Use only one sync tool. With both flags, every future selected login may be sent over SSH stdin. Only use a trusted, dedicated account authorized for all those logins. Remote AGY files and their `.previous` backups contain plaintext renewable credentials readable by that user and root. A shared unified session marker blocks writes.
+
+`--apply --interrupt` may cancel live work. Adding `--resume` requests continuation in the original sessions using agentapi and may consume quota. Only enable this for trusted sessions. Prompts cannot enforce tool restrictions or guarantee task completion. Optional `--watcher-session UUID` and `--timer-session UUID` track a DingTalk Python watcher and dws subscriptions with a three-minute check respectively. Keep session IDs and the remote `~/.gemini/agy-manager-recovery.json` private.
+
 ## Multi-Agent Usage (`codex` & `claude`)
 
 ```sh
@@ -125,7 +137,7 @@ agy-manager --agent claude sync server-b work
 
 > **Note on Claude Code & macOS**: On Linux servers, Claude Code writes OAuth tokens to `.credentials.json`, enabling full save/switch/SSH sync. On macOS, Claude Code stores OAuth tokens in the macOS Keychain by default rather than `.credentials.json`.
 
-## Security Model
+## CLI Vault Security Model
 
 - Encrypted credentials live in `~/.local/share/agy-manager/` (`0600`) and the Fernet key lives in `~/.config/agy-manager/key` (`0600`), both inside `0700` user-owned directories.
 - Plaintext token files are materialized only for the lifetime of an active session, updated if refreshed, and unlinked on clean exit. On abnormal termination, leftover files are preserved and reported rather than silently overwritten.

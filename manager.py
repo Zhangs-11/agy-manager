@@ -725,6 +725,480 @@ def _default_save_source(agent: str) -> Path:
     raise SystemExit(f"不支持的 Agent: {agent}")
 
 
+def desktop_rpc(info, name, params=None):
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", info["httpPort"], timeout=15)
+    try:
+        connection.request(
+            "POST",
+            "/exa.language_server_pb.LanguageServerService/" + name,
+            json.dumps(params or {}),
+            {"Content-Type": "application/json", "X-Codeium-Csrf-Token": info["csrfToken"]},
+        )
+        response = connection.getresponse()
+        require(response.status == 200, name + " 请求失败")
+        return json.load(response)
+    finally:
+        connection.close()
+
+
+def desktop_account(info):
+    require(desktop_rpc(info, "GetAuthStatus")["authResult"]["hasValidAuth"], "AGY 登录无效")
+    return desktop_rpc(info, "GetUserStatus")["userStatus"]["email"].casefold()
+
+
+def desktop_remote():
+    import pwd
+    import signal
+    import socket
+    import sqlite3
+    import time
+
+    os.umask(0o077)
+    config = json.loads(input())
+    home = Path.home().resolve(strict=True)
+    require(
+        sys.platform == "linux"
+        and socket.gethostname() == config["hostname"]
+        and pwd.getpwuid(os.getuid()).pw_name == config["user"]
+        and str(home) == config["home"]
+        and home.stat().st_uid == os.getuid(),
+        "SSH 主机、用户或主目录不匹配",
+    )
+    gemini = home / ".gemini"
+    root = gemini / "antigravity"
+    hub = home / ".antigravity-hub-server"
+    watcher = config["watcher_session"]
+    timer = config["timer_session"]
+    pending_path = gemini / "agy-manager-recovery.json"
+    rpc = desktop_rpc
+    store = write_atomic
+
+    def read(path):
+        return json.loads(path.read_bytes())
+
+    def trusted(path, directory=False):
+        info = path.lstat()
+        valid = stat.S_ISDIR if directory else stat.S_ISREG
+        require(
+            valid(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & (0o022 if directory else 0o077),
+            "请检查 AGY 目录或文件的属主和权限",
+        )
+
+    for path in (home, gemini, root, root / "daemon", hub):
+        trusted(path, directory=True)
+
+    def discover():
+        live = []
+        for path in (root / "daemon").glob("ls_*.json"):
+            trusted(path)
+            item = read(path)
+            proc = Path("/proc") / str(int(item["pid"]))
+            if proc.exists():
+                live.append((path, item, proc))
+        require(len(live) == 1, "需要唯一运行中的 AGY SSH Hub")
+        daemon, info, proc = live[0]
+        exe = (proc / "exe").resolve(strict=True)
+        args = (proc / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        require(
+            proc.stat().st_uid == os.getuid()
+            and exe.parent.parent == hub / "bin"
+            and exe.name == "language_server"
+            and args[0] == str(exe)
+            and args[-2:] == ["--workspace_id", "agy-hub-ssh"],
+            "远程进程不是预期的 SSH Hub",
+        )
+        return daemon, info, proc, args
+
+    def monitors(info):
+        # 只识别属于当前 Hub 的监听，不将 MCP、浏览器或构建进程当作切号条件。
+        if not watcher and not timer:
+            return {}
+        rows = subprocess.run(
+            ["ps", "--ppid", str(info["pid"]), "-ww", "-o", "args="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        require(rows.returncode == 0 or (rows.returncode == 1 and not rows.stderr), "无法核对监听进程")
+        result = {watcher: set(), timer: set()}
+        for line in rows.stdout.splitlines():
+            if watcher and line.startswith(f"python3 {root}/brain/{watcher}/scratch/dingtalk_watcher.py"):
+                result[watcher].add("watcher")
+            if (
+                timer
+                and "dws event consume user_im_message_receive_o2o " in line
+                and " --open-dingtalk-id " in line
+            ):
+                import hashlib
+
+                owner = line.split(" --open-dingtalk-id ", 1)[1].split()[0]
+                result[timer].add(hashlib.sha256(owner.encode()).hexdigest()[:20])
+        return result
+
+    def scheduled(info, item):
+        if not item.get("backgroundTaskCount"):
+            return False
+        # 该版本对 stepLimit 的处理不固定，每次只看本次返回的最新一段。
+        for end in range(item["stepCount"], 0, -500):
+            steps = rpc(
+                info,
+                "GetCascadeTrajectorySteps",
+                {"cascadeId": timer, "stepOffset": max(0, end - 500), "stepLimit": 500},
+            ).get("steps", [])
+            for s in reversed(steps[:500]):
+                if s.get("generic", {}).get("args", {}).get("CronExpression") == "*/3 * * * *":
+                    return s.get("status") == "CORTEX_STEP_STATUS_RUNNING"
+        return False
+
+    def snapshot(info):
+        items = rpc(info, "GetAllCascadeTrajectories")["trajectorySummaries"]
+        observed = monitors(info)
+        with sqlite3.connect(f"file:{root}/conversation_summaries.db?mode=ro", uri=True) as db:
+            children = dict(
+                db.execute(
+                    "SELECT conversation_id,parent_conversation_id FROM conversation_summaries WHERE status='CASCADE_RUN_STATUS_RUNNING' AND parent_conversation_id!=''"
+                )
+            )
+            parents = set(children.values())
+        jobs = {}
+        for key, x in items.items():
+            if children.get(key) in items:
+                continue
+            listeners = sorted(observed.get(key, ()))
+            count = x.get("backgroundTaskCount", 0)
+            cron = key == timer and count > len(listeners) and scheduled(info, x)
+            active = (
+                x.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+                or key in parents
+                or count > len(listeners) + int(cron)
+            )
+            if listeners or cron or active:
+                jobs[key] = {
+                    "listeners": listeners,
+                    "cron": cron,
+                    "active": active,
+                    "children": {
+                        c: items.get(c, {}).get("stepCount", 0) for c, p in children.items() if p == key
+                    },
+                    "steps": x.get("stepCount", 0),
+                    "sent": False,
+                }
+        return jobs
+
+    def progressed(item, before):
+        return item.get("stepCount", 0) > before and (
+            item.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+            or item.get("latestExecutorTerminationReason") == "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"
+        )
+
+    def recover(info):
+        if not pending_path.exists():
+            return
+        trusted(pending_path)
+        pending = read(pending_path)
+        if not pending:
+            return
+        items = rpc(info, "GetAllCascadeTrajectories").get("trajectorySummaries", {})
+        observed = monitors(info)
+        for key, job in list(pending.items()):
+            item = items.get(key)
+            if not item:
+                continue
+            missing = set(job["listeners"]) - observed.get(key, set())
+            cron = job["cron"] and not scheduled(info, item)
+            running = item.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+            children = [c for c, n in job["children"].items() if not progressed(items.get(c, {}), n)]
+            advanced = progressed(item, job["steps"]) and not children
+            if not missing and not cron and (not job["active"] or advanced):
+                pending.pop(key)
+                store(pending_path, json.dumps(pending).encode())
+                print("原会话已核验", file=sys.stderr)
+                continue
+            if job["sent"]:
+                continue
+            requests = []
+            if missing and key == watcher:
+                requests.append("恢复原 dingtalk_watcher.py 后台监听，沿用原状态。")
+            if missing and key == timer:
+                requests.append(
+                    f"切换前有 {len(job['listeners'])} 个不同对象的 dws event consume user_im_message_receive_o2o 监听。检查本会话最近运行的命令，按原对象逐个恢复缺少的常驻订阅，不要改成定时巡检。"
+                )
+            if cron:
+                requests.append(
+                    "恢复原有的每三分钟只读巡检（*/3 * * * *），在定时任务中明确禁止外发和业务写入。"
+                )
+            if job["active"] and not running and not advanced:
+                requests.append(
+                    "检查本次切号前正在执行的任务和子任务，从已有进度继续确实被中断的工作。如果原任务已经结束则不重复运行。"
+                )
+                if children:
+                    requests.append("由你统一核对并在原子会话继续被中断的子任务：" + ",".join(children))
+            if not requests:
+                continue
+            prompt = (
+                "用户授权的 AGY 切号恢复。"
+                + "".join(requests)
+                + "先核对现状，不重复启动，不扩大原授权。禁止发送任何外部消息、代回复、业务系统写入、发布或破坏性操作。"
+            )
+            env = dict(
+                os.environ,
+                ANTIGRAVITY_LS_ADDRESS=f"localhost:{info['httpPort']}",
+                ANTIGRAVITY_CSRF_TOKEN=info["csrfToken"],
+            )
+            job["sent"] = True
+            store(pending_path, json.dumps(pending).encode())
+            res = subprocess.run(
+                [root / "bin/agentapi", "send-message", key, prompt],
+                env=env,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if res.returncode:
+                job["sent"] = False
+                store(pending_path, json.dumps(pending).encode())
+                raise SystemExit("原会话恢复请求失败")
+            print("已请求原会话恢复", file=sys.stderr)
+        require(not pending, f"账号已切换，等待 {len(pending)} 个原会话恢复")
+
+    # 同一台服务器上的多个客户端也必须串行切换。
+    lock = os.open(hub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if config["resume"] and os.path.lexists(pending_path):
+        trusted(pending_path)
+    daemon, info, proc, args = discover()
+    print("connected", flush=True)
+    target = input()
+    current = desktop_account(info)
+    if current == target:
+        if config["resume"]:
+            recover(info)
+        print("verified", flush=True)
+        return
+    require(config["apply"], "远程账号与本机不同，未修改")
+    token = gemini / "jetski-standalone-oauth-token"
+    unified = gemini / "jetski-standalone-oauth-token-unified"
+    selector = gemini / "jetski-standalone-oauth-token-unified-session"
+    require(
+        not (gemini / "antigravity-unified-session").exists(), "暂不支持远端共享统一登录，请在远端手动切换"
+    )
+
+    def active_file():
+        if os.path.lexists(selector):
+            trusted(selector)
+            return unified
+        return token
+
+    active = active_file()
+    trusted(active)
+    old = active.read_bytes()
+    require(json.loads(old)["id_token_email"].casefold() in (current, target), "远程文件和运行中账号不一致")
+    env = dict(x.split(b"=", 1) for x in (proc / "environ").read_bytes().split(b"\0") if x)
+    require(
+        env.get(b"HOME") == os.fsencode(home)
+        and not env.get(b"DBUS_SESSION_BUS_ADDRESS")
+        and not env.get(b"DISPLAY"),
+        "仅支持无图形会话的文件登录",
+    )
+    log = (proc / "fd/2").resolve(strict=True)
+    require(log.parent == hub / "data" and log.is_file(), "日志路径不符")
+    for option, key in [("--http_server_port", "httpPort"), ("--https_server_port", "httpsPort")]:
+        args[args.index(option) + 1] = str(info[key])
+    print("ready", flush=True)
+    new = json.loads(input())
+    require(new["id_token_email"].casefold() == target, "账号不匹配")
+    destination = unified if new.get("unified") else token
+    if not config["interrupt"]:
+        terminals = rpc(info, "ListTerminals")
+        items = rpc(info, "GetAllCascadeTrajectories")["trajectorySummaries"]
+        require(
+            isinstance(terminals, dict)
+            and set(terminals) <= {"terminals"}
+            and terminals.get("terminals", []) == []
+            and all(
+                item.get("status") == "CASCADE_RUN_STATUS_IDLE"
+                and not any(item.get(key) for key in ("backgroundTaskCount", "notFullyIdle", "hasActivity"))
+                for item in items.values()
+            ),
+            "远端有任务或终端，等待空闲后重试",
+        )
+    waiting = snapshot(info) if config["resume"] else {}
+    require(
+        read(daemon) == info
+        and desktop_account(info) == current
+        and active_file() == active
+        and active.read_bytes() == old,
+        "远程登录已变化",
+    )
+    if waiting:
+        pending = read(pending_path) if pending_path.exists() else {}
+        pending.update(waiting)
+        store(pending_path, json.dumps(pending).encode())
+    if os.path.lexists(destination):
+        trusted(destination)
+        store(destination.with_suffix(".previous"), destination.read_bytes())
+    store(destination, json.dumps(new).encode())
+    if destination == unified:
+        store(selector, b"")
+    elif selector.exists():
+        os.replace(selector, selector.with_suffix(".previous"))
+    time.sleep(5)
+    if desktop_account(info) != target:
+        require(
+            desktop_account(info) == current
+            and discover()[1] == info
+            and active_file() == destination
+            and read(destination)["id_token_email"].casefold() == target,
+            "重启前远端状态已变化",
+        )
+        os.kill(info["pid"], signal.SIGTERM)
+        for _ in range(100):
+            if not proc.exists():
+                break
+            time.sleep(0.1)
+        require(not proc.exists(), "等待旧服务退出")
+        if not daemon.exists() or read(daemon)["pid"] == info["pid"]:
+            with log.open("ab") as out:
+                subprocess.Popen(
+                    args,
+                    env=env,
+                    cwd=home,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=out,
+                    start_new_session=True,
+                )
+        for _ in range(100):
+            if daemon.exists() and read(daemon)["pid"] != info["pid"]:
+                break
+            time.sleep(0.2)
+        time.sleep(2)
+    info = discover()[1]
+    require(desktop_account(info) == target, "远程账号核验失败")
+    if config["resume"]:
+        recover(info)
+    print("verified", flush=True)
+
+
+def desktop_sync(args):
+    import inspect
+
+    require(args.agent == "agy", "desktop-sync 仅支持 AGY")
+    require(not args.interrupt or args.apply, "--interrupt 需要 --apply")
+    require(not args.resume or args.interrupt, "--resume 需要 --interrupt")
+    for session in (args.watcher_session, args.timer_session):
+        if session is not None:
+            require(
+                args.resume and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", session),
+                "监听会话需要 --resume 和有效的会话 UUID",
+            )
+    require(
+        not args.watcher_session or args.watcher_session != args.timer_session, "监听和巡检需指定不同会话"
+    )
+    require(sys.platform == "darwin", "请在运行 Cockpit Tools 的 Mac 上执行")
+    if args.watch:
+        import time
+
+        ssh_cmd(args.host, None, "")
+        selection_path = _home() / ".cockpit_tools/current_account.json"
+        # 每轮单独执行，失败时不记录成功状态。只在本进程内保留选择时间。
+        version = None
+        verified = 0
+        while True:
+            stamp = selection_path.stat().st_mtime_ns if selection_path.is_file() else None
+            if version != stamp or time.monotonic() >= verified + 300 or version is None:
+                child_args = [
+                    "desktop-sync",
+                    args.host,
+                    "--hostname",
+                    args.hostname,
+                    "--user",
+                    args.user,
+                    "--home",
+                    args.home,
+                ]
+                for name in ("apply", "interrupt", "resume", "watcher_session", "timer_session"):
+                    value = getattr(args, name)
+                    if value:
+                        child_args.append("--" + name.replace("_", "-"))
+                        if isinstance(value, str):
+                            child_args.append(value)
+                result = subprocess.run([sys.executable, __file__, *child_args], check=False)
+                version = stamp if result.returncode == 0 else None
+                verified = time.monotonic()
+            time.sleep(30)
+    # 安装和 SSH 部署共用单文件，只向远端发送所需的函数定义。
+    source = "import fcntl,json,os,stat,subprocess,sys,tempfile\nfrom pathlib import Path\n"
+    source += "\n".join(
+        inspect.getsource(fn) for fn in (require, write_atomic, desktop_rpc, desktop_account, desktop_remote)
+    )
+    command = ssh_cmd(args.host, None, "python3 -I -c " + shlex.quote(source + "\ndesktop_remote()"))
+    command[2:2] = ["-oServerAliveInterval=10", "-oServerAliveCountMax=2"]
+    gemini = _home() / ".gemini"
+    cockpit = _home() / ".cockpit_tools/current_account.json"
+    selection = cockpit.read_bytes()
+    target = json.loads(selection)["email"].casefold()
+    require(re.fullmatch(r"[^\s@]+@[^\s@]+", target), "Cockpit 账号无效")
+    processes = subprocess.check_output(["/bin/ps", "-axo", "pid=,comm="], text=True)
+    live = {
+        int(row.split(None, 1)[0])
+        for row in processes.splitlines()
+        if row.endswith("/Antigravity.app/Contents/Resources/bin/language_server")
+    }
+    candidates = [
+        p
+        for p in (gemini / "antigravity/daemon").glob("hub_*.json")
+        if json.loads(p.read_bytes())["pid"] in live
+    ]
+    require(candidates, "等待本机 AGY 桌面启动")
+    active = max(candidates, key=lambda p: p.stat().st_mtime_ns)
+    info = json.loads(active.read_bytes())
+
+    def check_local():
+        require(
+            cockpit.read_bytes() == selection
+            and json.loads(active.read_bytes()) == info
+            and desktop_account(info) == target,
+            "本机账号正在切换，请重试",
+        )
+
+    check_local()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            print(json.dumps(vars(args)), file=child.stdin, flush=True)
+            require(child.stdout.readline().strip() == "connected", "无法核实远程 SSH Hub")
+            print(target, file=child.stdin, flush=True)
+            answer = child.stdout.readline().strip()
+            if answer == "ready" and args.apply:
+                unified = (gemini / "antigravity-unified-session").is_file()
+                path = gemini / (
+                    "antigravity-cli/antigravity-oauth-token-unified"
+                    if unified
+                    else "jetski-standalone-oauth-token"
+                )
+                data = json.loads(path.read_bytes())
+                require(bool(data.get("unified")) == unified, "登录方式不符")
+                if not data.get("id_token_email"):
+                    data["id_token_email"] = _jwt_email(data.get("id_token", ""))
+                payload = json.dumps(data)
+                require(
+                    identity(payload.encode()) == target and data["token"].get("access_token"),
+                    "本机凭据和当前账号不匹配",
+                )
+                check_local()
+                print(payload, file=child.stdin, flush=True)
+                answer = child.stdout.readline().strip()
+        finally:
+            child.stdin.close()
+        require(child.wait() == 0 and answer == "verified", "同步尚未完成")
+    check_local()
+    print("本机和远程 AGY 当前账号一致")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agy-manager",
@@ -779,6 +1253,18 @@ def build_parser() -> argparse.ArgumentParser:
     syn.add_argument("name", nargs="?", help="账号别名（默认使用当前已选）")
     syn.add_argument("--home", help="SSH 用户实际使用的绝对 HOME 路径")
 
+    desktop = sub.add_parser("desktop-sync", help="核对或同步 Mac 与 Linux SSH Hub 的 AGY 桌面登录")
+    desktop.add_argument("host", help="已信任的 SSH 别名")
+    desktop.add_argument("--hostname", required=True, help="预期的远程 hostname")
+    desktop.add_argument("--user", required=True, help="预期的远程系统用户")
+    desktop.add_argument("--home", required=True, help="预期的远程用户主目录")
+    desktop.add_argument("--apply", action="store_true", help="向远端发送当前账号的可续期凭据，必要时重启 Hub")
+    desktop.add_argument("--watch", action="store_true", help="前台每 30 秒检查变化，失败重试，每 5 分钟核验账号")
+    desktop.add_argument("--interrupt", action="store_true", help="允许中断运行中的任务和终端")
+    desktop.add_argument("--resume", action="store_true", help="请求原会话继续任务，可能消耗模型额度")
+    desktop.add_argument("--watcher-session", help="钉钉 Python 监听会话 UUID")
+    desktop.add_argument("--timer-session", help="钉钉订阅和三分钟巡检会话 UUID")
+
     return parser
 
 
@@ -788,6 +1274,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     agent = args.agent
     action = args.action
+
+    if action == "desktop-sync":
+        desktop_sync(args)
+        return
 
     if action == "uninstall":
         if _base().is_dir():

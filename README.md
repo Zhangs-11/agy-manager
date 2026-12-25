@@ -130,6 +130,30 @@ agy-run
 
 ---
 
+## 可选的 AGY 桌面账号同步
+
+`desktop-sync` 单独处理 Mac 上 Cockpit Tools 选中的 AGY 桌面账号。它不读取 `agy-list` 的账号库。上面的 CLI 命令仍然保持隔离。桌面同步依赖 AGY 内部接口，仅适用于已登录、正在运行的 Mac 桌面端和 Linux Remote SSH Hub。远端需要 Python 3.9+、文件登录和本人独占的系统用户。首次登录和授权请在 AGY 内完成。
+
+先通过已信任的 SSH 连接确认远端的主机名、系统用户和主目录。将示例中的四个值换成自己的实际值。先核验两端正在使用的账号。
+
+```sh
+ssh server-b 'hostname; id -un; echo "$HOME"'
+agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/alice
+```
+
+默认只核验一次。按需在第二条命令后追加参数。
+
+| 参数 | 行为 |
+| --- | --- |
+| `--apply` | 账号不同时向远端传输当前登录，并在必要时重启 SSH Hub。检测到活动会话、后台任务或终端时暂停切换。 |
+| `--watch` | 在前台每 30 秒检查一次 Cockpit 选择，失败后重试，每 5 分钟重新核验。按 Ctrl+C 停止。与 `--apply` 一起使用时，今后选中的账号也会同步。 |
+| `--apply --interrupt` | 允许中断运行中的任务和终端。未保存的工作可能丢失。 |
+| `--apply --interrupt --resume` | 切换前记录任务，切换后通过远端 agentapi 请求原会话继续，可能消耗额度。只在信任所有活动会话时启用。 |
+
+使用 `--resume` 时，可用 `--watcher-session UUID` 指定运行 dingtalk_watcher.py 的会话，用 `--timer-session UUID` 指定运行 dws 订阅和每三分钟巡检的会话。只检查切换前存在的任务。恢复请求要求禁止外发、发布和业务写入，提示词本身无法强制限制工具权限。进度检查不能保证任务完成或恢复原终端。待恢复记录保存在远端 `~/.gemini/agy-manager-recovery.json`，可用相同命令再次核验。
+
+**启用前请确认所有可能选中的账号都允许在该服务器使用。** 请只保留一个自动切号工具。凭据通过 SSH 标准输入传输。远端 AGY 会在 `~/.gemini` 中使用明文凭据文件，工具会保留被覆盖文件的 `.previous` 备份。远端同一系统用户和 root 能读取可续期凭据。请勿分享这些文件、个人命令或会话 ID。工具支持远端独立文件登录的传统和统一模式，遇到远端共享统一登录标记会停止写入。
+
 ## 多 Agent 兼容（Codex CLI & Claude Code）
 
 通过 `--agent` 参数即可使用同一套加密库与 SSH 同步流程管理 **Codex CLI** 和 **Claude Code**（数据隔离保存在 `~/.local/share/agy-manager/agents/<agent>/`，与 `agy` 互不冲突）：
@@ -171,7 +195,7 @@ agy-manager --agent claude sync server-b work
 
 ---
 
-## 安全模型与故障处理
+## CLI 账号库的安全模型与故障处理
 
 - **加密存储与权限**：加密账号位于 `~/.local/share/agy-manager/`（`*.enc` 及 `agents/*/*.enc`），密钥位于 `~/.config/agy-manager/key`，目录权限强制 `0700`、文件权限强制 `0600`。不要在多人共享同一 Linux 用户的账号下保存私人凭据；同一系统用户及 `root` 可访问本地密钥。
 - **最小化明文窗口**：运行时按需将单个账号释放到隔离目录，退出时自动回写续期后的新凭据并删除明文文件。若进程被强杀或断电残留了明文登录文件，工具会主动中止并打印路径，请先确认无残留进程后再核对处理。
