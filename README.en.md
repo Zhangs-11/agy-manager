@@ -109,7 +109,11 @@ Run on a Mac with Cockpit Tools and AGY Desktop connected to a signed-in Linux R
 agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/alice
 ```
 
-Add `--apply` to change the remote desktop login when idle, restarting the Hub if needed. Add `--watch` to poll in the foreground every 30 seconds, retry failures and recheck every five minutes. Stop with Ctrl+C. Use only one sync tool. With both flags, every future selected login may be sent over SSH stdin. Only use a trusted, dedicated account authorized for all those logins. Remote AGY files and their `.previous` backups contain plaintext renewable credentials readable by that user and root. A shared unified session marker blocks writes.
+Add `--apply` to change the remote desktop login when idle, restarting the Hub if needed. Add `--watch` to poll in the foreground every five seconds, retry failures after 30 seconds and recheck every five minutes. Stop with Ctrl+C. Use only one sync tool. With both flags, every future selected login may be sent over SSH stdin. Only use a trusted, dedicated account authorized for all those logins. Remote AGY files and their `.previous` backups contain plaintext renewable credentials readable by that user and root. A shared unified session marker blocks writes.
+
+Add `--verify-window` to check the email in the SSH window's Settings menu. Use the exact SSH alias shown by AGY. The macOS installer checks for `websockets>=15`. This feature requires AGY's existing local debugging interface, connection log and English or Chinese UI. It does not enable a debugging port. If verification fails, the server login may already have changed.
+
+With `--apply`, a stale window can reload once per selection and window. Detected drafts, attachments, dialogs, terminals and editors block the reload. Save important work first. Detection depends on the AGY version.
 
 `--apply --interrupt` may cancel live work. Adding `--resume` requests continuation in the original sessions using agentapi and may consume quota. Only enable this for trusted sessions. Prompts cannot enforce tool restrictions or guarantee task completion. Optional `--watcher-session UUID` and `--timer-session UUID` track a DingTalk Python watcher and dws subscriptions with a three-minute check respectively. Keep session IDs and the remote `~/.gemini/agy-manager-recovery.json` private.
 

@@ -12,6 +12,7 @@ requires-python = ">=3.9"
 authors = [{ name = "Zhangs-11" }]
 dependencies = [
     "cryptography>=41",
+    "websockets>=15; sys_platform == 'darwin'",
 ]
 keywords = [
     "antigravity",

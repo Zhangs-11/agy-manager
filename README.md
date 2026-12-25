@@ -146,13 +146,26 @@ agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/a
 | 参数 | 行为 |
 | --- | --- |
 | `--apply` | 账号不同时向远端传输当前登录，并在必要时重启 SSH Hub。检测到活动会话、后台任务或终端时暂停切换。 |
-| `--watch` | 在前台每 30 秒检查一次 Cockpit 选择，失败后重试，每 5 分钟重新核验。按 Ctrl+C 停止。与 `--apply` 一起使用时，今后选中的账号也会同步。 |
+| `--watch` | 在前台每 5 秒检查一次 Cockpit 选择，同一选择失败后 30 秒重试，成功后每 5 分钟重新核验。按 Ctrl+C 停止。与 `--apply` 一起使用时，今后选中的账号也会同步。 |
+| `--verify-window` | 同时核对远程窗口设置里显示的邮箱。配合 `--apply` 时，服务账号一致但窗口仍显示旧账号才会尝试刷新。 |
 | `--apply --interrupt` | 允许中断运行中的任务和终端。未保存的工作可能丢失。 |
 | `--apply --interrupt --resume` | 切换前记录任务，切换后通过远端 agentapi 请求原会话继续，可能消耗额度。只在信任所有活动会话时启用。 |
 
 使用 `--resume` 时，可用 `--watcher-session UUID` 指定运行 dingtalk_watcher.py 的会话，用 `--timer-session UUID` 指定运行 dws 订阅和每三分钟巡检的会话。只检查切换前存在的任务。恢复请求要求禁止外发、发布和业务写入，提示词本身无法强制限制工具权限。进度检查不能保证任务完成或恢复原终端。待恢复记录保存在远端 `~/.gemini/agy-manager-recovery.json`，可用相同命令再次核验。
 
 **启用前请确认所有可能选中的账号都允许在该服务器使用。** 请只保留一个自动切号工具。凭据通过 SSH 标准输入传输。远端 AGY 会在 `~/.gemini` 中使用明文凭据文件，工具会保留被覆盖文件的 `.previous` 备份。远端同一系统用户和 root 能读取可续期凭据。请勿分享这些文件、个人命令或会话 ID。工具支持远端独立文件登录的传统和统一模式，遇到远端共享统一登录标记会停止写入。
+
+### 核验 SSH 窗口
+
+在 Mac 上安装或升级后，使用 AGY 窗口中显示的 SSH 别名。以下命令只核验一次，会短暂打开并收起设置菜单。
+
+```sh
+agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/alice --verify-window
+```
+
+需要持续同步时，在同一命令后追加 `--apply --watch`。Mac 安装脚本会检查 `websockets>=15`。窗口核验依赖 AGY 已开启的本机调试接口、连接日志和中英文设置菜单。工具不会主动开启调试端口。找不到唯一窗口、窗口正在加载或账号无法读取时，命令会报告未完成。此时远程服务可能已切换。
+
+刷新前会再次核对当前账号和窗口。检测到草稿、附件、弹窗、终端或编辑器时暂缓刷新。每次选择在同一窗口最多自动刷新一次。界面识别依赖 AGY 版本，重要内容请先保存。
 
 ## 多 Agent 兼容（Codex CLI & Claude Code）
 

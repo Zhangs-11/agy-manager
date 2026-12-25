@@ -153,20 +153,26 @@ else
 fi
 
 PYTHON_BIN="python3"
-if ! python3 -c 'import cryptography' >/dev/null 2>&1; then
+check_runtime() {
+    "$1" -c 'import cryptography' || return 1
+    if [ "$(uname -s)" = Darwin ]; then
+        "$1" -c 'from importlib.metadata import version; raise SystemExit(int(version("websockets").split(".")[0]) < 15)'
+    fi
+}
+if ! check_runtime python3 >/dev/null 2>&1; then
     VENV_DIR="$HOME/.local/share/agy-manager/venv"
     mkdir -p "$HOME/.local/share/agy-manager"
     chmod 700 "$HOME/.local/share/agy-manager"
     if [ ! -x "$VENV_DIR/bin/python" ]; then
-        echo "未检测到 Python cryptography 库，正在创建独立虚拟环境..."
+        echo "正在为缺少的 Python 依赖创建独立虚拟环境..."
         if ! python3 -m venv "$VENV_DIR"; then
             echo "Error: 创建 venv 失败。Debian/Ubuntu 请先运行 sudo apt install python3-venv，或手动安装 pip3 install --user 'cryptography>=41'。" >&2
             exit 1
         fi
     fi
     PYTHON_BIN="$VENV_DIR/bin/python"
-    if ! "$PYTHON_BIN" -c 'import cryptography' >/dev/null 2>&1; then
-        "$PYTHON_BIN" -m pip install --quiet 'cryptography>=41'
+    if ! check_runtime "$PYTHON_BIN" >/dev/null 2>&1; then
+        "$PYTHON_BIN" -m pip install --quiet 'cryptography>=41' 'websockets>=15; sys_platform == "darwin"'
     fi
 fi
 

@@ -1084,6 +1084,150 @@ def desktop_remote():
     print("verified", flush=True)
 
 
+def desktop_window_address(host: str) -> str:
+    import http.client
+
+    library = _home() / "Library"
+    log = library / "Logs/Antigravity/main.log"
+    port_file = library / "Application Support/Antigravity/DevToolsActivePort"
+    require(log.is_file() and port_file.is_file(), "等待 AGY 桌面的本地窗口接口和 SSH 连接日志")
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - 524288))
+        ports = re.findall(
+            rb"\[SSH\] Connected to " + re.escape(host.encode()) + rb" at http://127\.0\.0\.1:(\d+)/",
+            stream.read(),
+        )
+    require(ports, "未找到此 SSH 别名对应的 AGY 窗口")
+    port = int(ports[-1])
+    debug = int(port_file.read_text().splitlines()[0])
+    require(0 < debug < 65536, "AGY 本地窗口端口无效")
+    owners = subprocess.check_output(
+        ["/usr/sbin/lsof", "-nP", f"-iTCP:{debug}", "-sTCP:LISTEN", "-t"], text=True
+    ).split()
+    require(len(owners) == 1, "无法确定窗口接口所属进程")
+    command = subprocess.check_output(["/bin/ps", "-p", owners[0], "-o", "comm="], text=True).strip()
+    require(command == "/Applications/Antigravity.app/Contents/MacOS/Antigravity", "窗口接口所属进程不符")
+    conn = http.client.HTTPConnection("127.0.0.1", debug, timeout=3)
+    try:
+        conn.request("GET", "/json/list")
+        pages = [
+            p for p in json.load(conn.getresponse())
+            if p["type"] == "page" and p["url"].startswith(f"http://127.0.0.1:{port}/")
+        ]
+    finally:
+        conn.close()
+    require(len(pages) == 1, "等待唯一的远程窗口")
+    page = pages[0]["id"]
+    require(re.fullmatch("[0-9a-fA-F]+", page), "窗口编号异常")
+    return f"ws://127.0.0.1:{debug}/devtools/page/{page}"
+
+
+def window_evaluate(ws, script: str, host: str):
+    # 只传入 JSON 编码的主机别名，账号比对在本地完成。
+    expression = "(" + script + ")(" + json.dumps(host) + ")"
+    ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {
+        "expression": expression, "returnByValue": True, "awaitPromise": True,
+    }}))
+    while True:
+        reply = json.loads(ws.recv(timeout=6))
+        if reply.get("id") == 1:
+            require("result" in reply and not reply["result"].get("exceptionDetails"), "AGY 界面检查失败")
+            return reply["result"]["result"].get("value")
+
+
+WINDOW_ACCOUNT = r"""async host => {
+    const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const buttons = () => Array.from(document.querySelectorAll('button')).filter(visible);
+    const ssh = buttons().find(b => /^SSH[:：]/.test(b.title) && b.title.replace(/^SSH[:：]\s*/, '') === host);
+    const settings = buttons().filter(b => ['设置','Settings'].includes(b.innerText.trim())
+        && b.classList.contains('agy-button') && !b.closest('[role=dialog]'));
+    if (!ssh || settings.length !== 1) return {status:'loading'};
+    const button = settings[0];
+    const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const account = () => buttons().filter(b => b.closest('[role=dialog]') && b.innerText.length < 120 &&
+         b.innerText.split('\n').some(line => email.test(line.trim())));
+    const previous = document.activeElement;
+    const opened = !account().length;
+    if (opened) {
+        if (previous?.matches('textarea,input,[contenteditable=true]') && document.hasFocus()
+            && (previous.value ?? previous.innerText).trim()) return {status:'editing'};
+        if (Array.from(document.querySelectorAll('[role="dialog"],[role="menu"],[aria-modal="true"]')).some(visible)) return {status:'busy'};
+        button.click();
+        for (let n=0; !account().length && n<8; ++n) await new Promise(resolve => setTimeout(resolve, 45));
+    }
+    const found = account();
+    const names = found.flatMap(b=>b.innerText.split('\n').map(s=>s.trim()).filter(s=>email.test(s)));
+    if (opened && found.length) {
+        found[0].closest('[role=dialog]').dispatchEvent(new KeyboardEvent('keydown',
+            {key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
+        for (let n=0; account().length && n<10; ++n) await new Promise(resolve=>setTimeout(resolve,40));
+        if (previous?.isConnected && previous !== document.body && !account().length &&
+            (document.activeElement===button || document.activeElement===document.body)) {
+            previous.focus({preventScroll:true});
+        }
+    }
+    return {status:names.length===1?'read':'unknown', email:names.length===1?names[0]:'',
+            opened, closed:!account().length};
+}"""
+
+WINDOW_GUARD = r"""host => {
+    const shown = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    if (!Array.from(document.querySelectorAll('button')).some(b=>shown(b) && /^SSH[:：]/.test(b.title) && b.title.replace(/^SSH[:：]\s*/, '') === host))
+        return '等待远程窗口';
+    if (Array.from(document.querySelectorAll('[role=dialog],[role=menu],[aria-modal=true],.xterm,.monaco-editor')).some(shown))
+        return '有弹窗、终端或编辑器，稍后再试';
+    const editors = Array.from(document.querySelectorAll(
+        'textarea,input:not([type=hidden]),[contenteditable=true]')).filter(shown);
+    if (!editors.some(e=>e.matches('textarea,[contenteditable=true]')) ||
+        editors.some(e => (e.value ?? e.innerText).trim() || e.querySelector('img,video,[contenteditable=false]'))
+        || Array.from(document.querySelectorAll('input[type=file]')).some(e => e.files?.length) ||
+        Array.from(document.querySelectorAll('button')).some(b=>shown(b) &&
+            /移除附件|删除附件|移除图片|删除图片|Remove attachment|Remove image|停止录制|Stop recording/i.test(b.ariaLabel || b.title)))
+        return '无法确认输入区为空，暂缓刷新';
+    return 'safe';
+}"""
+
+WINDOW_REFRESH = """host => {
+    const status = (""" + WINDOW_GUARD + """)(host);
+    if (status !== 'safe') return status;
+    window.location.reload();
+    return 'refreshing';
+}"""
+
+
+def verify_desktop_window(host, target, selection, apply, check_local):
+    import time
+
+    from websockets.sync.client import connect
+
+    address = desktop_window_address(host)
+    marker = _base() / ("refresh-" + hashlib.sha256(host.encode()).hexdigest())
+    key = hashlib.sha256(selection + address.encode()).hexdigest()
+    with connect(address, proxy=None, open_timeout=3) as ws:
+        state = window_evaluate(ws, WINDOW_ACCOUNT, host)
+        require(state["status"] == "read", "等待窗口账号可读 " + state["status"])
+        require(not state["opened"] or state["closed"], "等待设置菜单收起")
+        if state["email"].casefold() == target:
+            return
+        require(apply, "远程窗口仍显示其他账号，未刷新")
+        private(_base())
+        require(not marker.exists() or marker.read_text() != key, "本次切换已请求刷新，等待窗口更新")
+        check_local()
+        require(desktop_window_address(host) == address, "窗口连接发生变化")
+        # 同一次选择在同一个窗口最多刷新一次，检查和刷新在同一界面事件中执行。
+        result = window_evaluate(ws, WINDOW_REFRESH, host)
+        require(result == "refreshing", result)
+        write_atomic(marker, key.encode())
+        print("已请求刷新远程窗口，等待界面核验", flush=True)
+    time.sleep(2)
+    check_local()
+    require(desktop_window_address(host) == address, "刷新期间窗口连接发生变化")
+    with connect(address, proxy=None, open_timeout=3) as ws:
+        state = window_evaluate(ws, WINDOW_ACCOUNT, host)
+        require(state["status"] == "read" and state["email"].casefold() == target
+                and (not state["opened"] or state["closed"]), "刷新后尚未核实窗口账号，请稍后再试")
+
+
 def desktop_sync(args):
     import inspect
 
@@ -1107,10 +1251,10 @@ def desktop_sync(args):
         selection_path = _home() / ".cockpit_tools/current_account.json"
         # 每轮单独执行，失败时不记录成功状态。只在本进程内保留选择时间。
         version = None
-        verified = 0
+        next_check = 0
         while True:
             stamp = selection_path.stat().st_mtime_ns if selection_path.is_file() else None
-            if version != stamp or time.monotonic() >= verified + 300 or version is None:
+            if version != stamp or time.monotonic() >= next_check:
                 child_args = [
                     "desktop-sync",
                     args.host,
@@ -1121,16 +1265,16 @@ def desktop_sync(args):
                     "--home",
                     args.home,
                 ]
-                for name in ("apply", "interrupt", "resume", "watcher_session", "timer_session"):
+                for name in ("apply", "verify_window", "interrupt", "resume", "watcher_session", "timer_session"):
                     value = getattr(args, name)
                     if value:
                         child_args.append("--" + name.replace("_", "-"))
                         if isinstance(value, str):
                             child_args.append(value)
                 result = subprocess.run([sys.executable, __file__, *child_args], check=False)
-                version = stamp if result.returncode == 0 else None
-                verified = time.monotonic()
-            time.sleep(30)
+                version = stamp
+                next_check = time.monotonic() + (300 if result.returncode == 0 else 30)
+            time.sleep(5)
     # 安装和 SSH 部署共用单文件，只向远端发送所需的函数定义。
     source = "import fcntl,json,os,stat,subprocess,sys,tempfile\nfrom pathlib import Path\n"
     source += "\n".join(
@@ -1140,6 +1284,7 @@ def desktop_sync(args):
     command[2:2] = ["-oServerAliveInterval=10", "-oServerAliveCountMax=2"]
     gemini = _home() / ".gemini"
     cockpit = _home() / ".cockpit_tools/current_account.json"
+    require(cockpit.is_file(), "未找到 Cockpit Tools 当前账号")
     selection = cockpit.read_bytes()
     target = json.loads(selection)["email"].casefold()
     require(re.fullmatch(r"[^\s@]+@[^\s@]+", target), "Cockpit 账号无效")
@@ -1196,7 +1341,12 @@ def desktop_sync(args):
             child.stdin.close()
         require(child.wait() == 0 and answer == "verified", "同步尚未完成")
     check_local()
-    print("本机和远程 AGY 当前账号一致")
+    if args.verify_window:
+        verify_desktop_window(args.host, target, selection, args.apply, check_local)
+        check_local()
+        print("本机、远程 AGY 服务和 SSH 窗口显示的账号一致")
+    else:
+        print("本机和远程 AGY 服务账号一致，未检查窗口")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1259,7 +1409,8 @@ def build_parser() -> argparse.ArgumentParser:
     desktop.add_argument("--user", required=True, help="预期的远程系统用户")
     desktop.add_argument("--home", required=True, help="预期的远程用户主目录")
     desktop.add_argument("--apply", action="store_true", help="向远端发送当前账号的可续期凭据，必要时重启 Hub")
-    desktop.add_argument("--watch", action="store_true", help="前台每 30 秒检查变化，失败重试，每 5 分钟核验账号")
+    desktop.add_argument("--watch", action="store_true", help="前台每 5 秒检查变化，失败重试，每 5 分钟核验账号")
+    desktop.add_argument("--verify-window", action="store_true", help="检查 SSH 窗口显示的邮箱，配合 --apply 可安全刷新")
     desktop.add_argument("--interrupt", action="store_true", help="允许中断运行中的任务和终端")
     desktop.add_argument("--resume", action="store_true", help="请求原会话继续任务，可能消耗模型额度")
     desktop.add_argument("--watcher-session", help="钉钉 Python 监听会话 UUID")

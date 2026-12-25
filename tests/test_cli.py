@@ -76,7 +76,24 @@ class AgyManagerIsolatedTests(unittest.TestCase):
             "desktop-sync", "localhost", "--hostname", os.uname().nodename,
             "--user", str(os.getuid()), "--home", str(self.home),
         ])
-        self.assertFalse(any((args.apply, args.interrupt, args.resume, args.watch)))
+        self.assertFalse(any((args.apply, args.interrupt, args.resume, args.watch, args.verify_window)))
+
+    def test_window_verification_does_not_grant_write_access(self) -> None:
+        from manager import build_parser
+
+        args = build_parser().parse_args([
+            "desktop-sync", "localhost", "--hostname", os.uname().nodename,
+            "--user", str(os.getuid()), "--home", str(self.home), "--verify-window", "--watch",
+        ])
+        self.assertTrue(args.verify_window and args.watch)
+        self.assertFalse(args.apply or args.interrupt or args.resume)
+
+    def test_window_check_requires_local_desktop_before_ssh(self) -> None:
+        result = _run_manager(self.home, "desktop-sync", "localhost", "--hostname", os.uname().nodename,
+                              "--user", str(os.getuid()), "--home", str(self.home), "--verify-window")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cockpit Tools", result.stderr.decode())
+        self.assertFalse((self.home / ".local").exists())
 
     def test_install_upgrade_uninstall_and_purge_lifecycle(self) -> None:
         env = os.environ.copy()
