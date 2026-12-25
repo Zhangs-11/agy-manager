@@ -1276,7 +1276,10 @@ def main(argv: list[str] | None = None) -> None:
     action = args.action
 
     if action == "desktop-sync":
-        desktop_sync(args)
+        try:
+            desktop_sync(args)
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
         return
 
     if action == "uninstall":
