@@ -814,6 +814,8 @@ def desktop_remote():
         return daemon, info, proc, args
 
     def monitors(info):
+        import hashlib
+
         # 只识别属于当前 Hub 的监听，不将 MCP、浏览器或构建进程当作切号条件。
         if not watcher and not timer:
             return {}
@@ -833,10 +835,12 @@ def desktop_remote():
                 and "dws event consume user_im_message_receive_o2o " in line
                 and " --open-dingtalk-id " in line
             ):
-                import hashlib
-
                 owner = line.split(" --open-dingtalk-id ", 1)[1].split()[0]
                 result[timer].add(hashlib.sha256(owner.encode()).hexdigest()[:20])
+            if (timer and config["subscriptions_only"] and "dws event consume user_im_message_receive_group " in line
+                    and " --group " in line):
+                group = line.split(" --group ", 1)[1].split()[0]
+                result[timer].add("group-" + hashlib.sha256(group.encode()).hexdigest()[:20])
         return result
 
     def scheduled(info, item):
@@ -870,7 +874,8 @@ def desktop_remote():
                 continue
             listeners = sorted(observed.get(key, ()))
             count = x.get("backgroundTaskCount", 0)
-            cron = key == timer and count > len(listeners) and scheduled(info, x)
+            cron = (not config["subscriptions_only"] and key == timer
+                    and count > len(listeners) and scheduled(info, x))
             active = (
                 x.get("status") == "CASCADE_RUN_STATUS_RUNNING"
                 or key in parents
@@ -896,6 +901,10 @@ def desktop_remote():
         )
 
     def recover(info):
+        observed = monitors(info)
+        if watcher or timer:
+            print(f"当前监听进程 {len(observed.get(watcher, ())) if watcher else 0}，"
+                  f"不同订阅对象 {len(observed.get(timer, ())) if timer else 0}", file=sys.stderr)
         if not pending_path.exists():
             return
         trusted(pending_path)
@@ -903,13 +912,12 @@ def desktop_remote():
         if not pending:
             return
         items = rpc(info, "GetAllCascadeTrajectories").get("trajectorySummaries", {})
-        observed = monitors(info)
         for key, job in list(pending.items()):
             item = items.get(key)
             if not item:
                 continue
             missing = set(job["listeners"]) - observed.get(key, set())
-            cron = job["cron"] and not scheduled(info, item)
+            cron = job["cron"] and not config["subscriptions_only"] and not scheduled(info, item)
             running = item.get("status") == "CASCADE_RUN_STATUS_RUNNING"
             children = [c for c, n in job["children"].items() if not progressed(items.get(c, {}), n)]
             advanced = progressed(item, job["steps"]) and not children
@@ -924,8 +932,10 @@ def desktop_remote():
             if missing and key == watcher:
                 requests.append("恢复原 dingtalk_watcher.py 后台监听，沿用原状态。")
             if missing and key == timer:
+                groups = sum(name.startswith("group-") for name in job["listeners"])
                 requests.append(
-                    f"切换前有 {len(job['listeners'])} 个不同对象的 dws event consume user_im_message_receive_o2o 监听。检查本会话最近运行的命令，按原对象逐个恢复缺少的常驻订阅，不要改成定时巡检。"
+                    f"切换前有 {len(job['listeners']) - groups} 个单聊和 {groups} 个群聊的 dws event consume 常驻订阅。"
+                    "检查本会话最近运行的命令，按原对象逐个恢复缺少的常驻订阅，不要改成定时巡检。"
                 )
             if cron:
                 requests.append(
@@ -963,7 +973,9 @@ def desktop_remote():
                 store(pending_path, json.dumps(pending).encode())
                 raise SystemExit("原会话恢复请求失败")
             print("已请求原会话恢复", file=sys.stderr)
-        require(not pending, f"账号已切换，等待 {len(pending)} 个原会话恢复")
+        if pending:
+            print("pending", flush=True)
+            raise SystemExit(f"账号已切换，等待 {len(pending)} 个原会话恢复")
 
     # 同一台服务器上的多个客户端也必须串行切换。
     lock = os.open(hub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -974,12 +986,11 @@ def desktop_remote():
     print("connected", flush=True)
     target = input()
     current = desktop_account(info)
-    if current == target:
-        if config["resume"]:
-            recover(info)
+    if not config["apply"]:
+        require(current == target, "远程账号与本机不同，未修改")
+        print("authenticated", flush=True)
         print("verified", flush=True)
         return
-    require(config["apply"], "远程账号与本机不同，未修改")
     token = gemini / "jetski-standalone-oauth-token"
     unified = gemini / "jetski-standalone-oauth-token-unified"
     selector = gemini / "jetski-standalone-oauth-token-unified-session"
@@ -998,16 +1009,30 @@ def desktop_remote():
     old = active.read_bytes()
     require(json.loads(old)["id_token_email"].casefold() in (current, target), "远程文件和运行中账号不一致")
     env = dict(x.split(b"=", 1) for x in (proc / "environ").read_bytes().split(b"\0") if x)
-    require(
-        env.get(b"HOME") == os.fsencode(home)
-        and not env.get(b"DBUS_SESSION_BUS_ADDRESS")
-        and not env.get(b"DISPLAY"),
-        "仅支持无图形会话的文件登录",
-    )
+    require(env.get(b"HOME") == os.fsencode(home) and not any(
+        env.get(key) for key in (b"DISPLAY", b"WAYLAND_DISPLAY", b"KDE_FULL_SESSION")
+    ), "仅支持无图形会话的文件登录")
+    # 无图形会话的 systemd 用户也可能有 D-Bus，核对已运行和可激活的密钥环服务。
+    runtime = Path(os.fsdecode(env.get(b"XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}".encode())))
+    if env.get(b"DBUS_SESSION_BUS_ADDRESS") or (runtime / "bus").exists():
+        bus = subprocess.run(
+            ["busctl", "--user", "--no-pager", "--no-legend", "list"],
+            env=env, capture_output=True, timeout=5, check=True,
+        )
+        names = {row.split()[0] for row in bus.stdout.splitlines() if row.strip()}
+        require(b"org.freedesktop.DBus" in names and not any(
+            name.startswith((b"org.freedesktop.secrets", b"org.kde.kwallet")) for name in names
+        ), "无法确认远端为文件登录，请核对密钥环服务")
     log = (proc / "fd/2").resolve(strict=True)
     require(log.parent == hub / "data" and log.is_file(), "日志路径不符")
     for option, key in [("--http_server_port", "httpPort"), ("--https_server_port", "httpsPort")]:
         args[args.index(option) + 1] = str(info[key])
+    if current == target:
+        print("authenticated", flush=True)
+        if config["resume"]:
+            recover(info)
+        print("verified", flush=True)
+        return
     print("ready", flush=True)
     new = json.loads(input())
     require(new["id_token_email"].casefold() == target, "账号不匹配")
@@ -1046,8 +1071,11 @@ def desktop_remote():
         store(selector, b"")
     elif selector.exists():
         os.replace(selector, selector.with_suffix(".previous"))
-    time.sleep(5)
-    if desktop_account(info) != target:
+    for _ in range(5):
+        time.sleep(1)
+        if desktop_account(info) == target:
+            break
+    else:
         require(
             desktop_account(info) == current
             and discover()[1] == info
@@ -1079,6 +1107,7 @@ def desktop_remote():
         time.sleep(2)
     info = discover()[1]
     require(desktop_account(info) == target, "远程账号核验失败")
+    print("authenticated", flush=True)
     if config["resume"]:
         recover(info)
     print("verified", flush=True)
@@ -1228,10 +1257,101 @@ def verify_desktop_window(host, target, selection, apply, check_local):
                 and (not state["opened"] or state["closed"]), "刷新后尚未核实窗口账号，请稍后再试")
 
 
+def desktop_notice(host, message):
+    # 通知只包含主机别名和固定文案，不转发账号、SSH 输出或会话内容。
+    script = (
+        'on run argv\n'
+        'display notification (item 2 of argv) with title ("AGY · " & (item 1 of argv))\n'
+        'end run'
+    )
+    result = subprocess.run(["/usr/bin/osascript", "-e", script, host, message], check=False, timeout=8)
+    if result.returncode:
+        print("macOS 未接受通知，请检查通知设置", file=sys.stderr, flush=True)
+
+
+def desktop_watch(args):
+    import datetime
+    import time
+
+    ssh_cmd(args.host, None, "")
+    selection = _home() / ".cockpit_tools/current_account.json"
+    command = [sys.executable, "-u", __file__, "desktop-sync", args.host, "--hostname", args.hostname,
+               "--user", args.user, "--home", args.home]
+    for name in ("apply", "verify_window", "interrupt", "resume", "watcher_session",
+                 "timer_session", "subscriptions_only"):
+        value = getattr(args, name)
+        if value:
+            command.append("--" + name.replace("_", "-"))
+            if isinstance(value, str):
+                command.append(value)
+
+    def stamp():
+        return selection.stat().st_mtime_ns if selection.is_file() else None
+
+    def report(message, notify=False):
+        print(datetime.datetime.now().isoformat(timespec="seconds"), message, flush=True)
+        if notify and args.notify:
+            desktop_notice(args.host, message)
+
+    version = None
+    next_check = 0
+    pending = False
+    failures = 0
+    announced = False
+    while True:
+        current = stamp()
+        if current == version and time.monotonic() < next_check:
+            time.sleep(1)
+            continue
+        if current != version:
+            version = current
+            pending, failures, announced = True, 0, False
+            if current is not None:
+                report("正在同步账号" if args.apply else "正在核验账号", True)
+
+        reason = "本机 AGY 或 Cockpit 账号尚未就绪"
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
+            for line in child.stdout:
+                event = line.strip()
+                if event == "正在核验远程服务":
+                    reason = "SSH 连接、目标身份或远程登录核验失败"
+                elif event == "正在写入远程账号":
+                    reason = "远程凭据更新或服务重启未完成"
+                    pending = True
+                elif event == "远程账号已切换":
+                    pending = True
+                    if not announced and stamp() == version:
+                        report("远程账号已切换，正在恢复任务" if args.resume else "远程账号已切换，正在核验", True)
+                        announced = True
+                elif event == "正在核验窗口":
+                    reason = "窗口忙碌或显示的账号尚未核实"
+                elif event == "正在核验任务":
+                    reason = "原会话任务尚未恢复"
+                if event != "远程账号已切换":
+                    report(event)
+            success = child.wait() == 0
+        if stamp() != version:
+            continue
+        if success:
+            status = "服务和窗口账号一致" if args.verify_window else "服务账号一致"
+            if args.resume:
+                status += "，待恢复任务已核验"
+            report(status, pending or failures >= 3)
+            pending, failures, announced = False, 0, False
+            delay = 300
+        else:
+            failures += 1
+            delay = 4 if failures <= 6 else 30
+            report(f"{reason}，{delay} 秒后重试", failures == 3)
+        next_check = time.monotonic() + delay
+
+
 def desktop_sync(args):
     import inspect
 
     require(args.agent == "agy", "desktop-sync 仅支持 AGY")
+    require(not args.notify or args.watch, "--notify 需要 --watch")
+    require(not args.subscriptions_only or args.timer_session, "--subscriptions-only 需要 --timer-session")
     require(not args.interrupt or args.apply, "--interrupt 需要 --apply")
     require(not args.resume or args.interrupt, "--resume 需要 --interrupt")
     for session in (args.watcher_session, args.timer_session):
@@ -1245,36 +1365,7 @@ def desktop_sync(args):
     )
     require(sys.platform == "darwin", "请在运行 Cockpit Tools 的 Mac 上执行")
     if args.watch:
-        import time
-
-        ssh_cmd(args.host, None, "")
-        selection_path = _home() / ".cockpit_tools/current_account.json"
-        # 每轮单独执行，失败时不记录成功状态。只在本进程内保留选择时间。
-        version = None
-        next_check = 0
-        while True:
-            stamp = selection_path.stat().st_mtime_ns if selection_path.is_file() else None
-            if version != stamp or time.monotonic() >= next_check:
-                child_args = [
-                    "desktop-sync",
-                    args.host,
-                    "--hostname",
-                    args.hostname,
-                    "--user",
-                    args.user,
-                    "--home",
-                    args.home,
-                ]
-                for name in ("apply", "verify_window", "interrupt", "resume", "watcher_session", "timer_session"):
-                    value = getattr(args, name)
-                    if value:
-                        child_args.append("--" + name.replace("_", "-"))
-                        if isinstance(value, str):
-                            child_args.append(value)
-                result = subprocess.run([sys.executable, __file__, *child_args], check=False)
-                version = stamp
-                next_check = time.monotonic() + (300 if result.returncode == 0 else 30)
-            time.sleep(5)
+        return desktop_watch(args)
     # 安装和 SSH 部署共用单文件，只向远端发送所需的函数定义。
     source = "import fcntl,json,os,stat,subprocess,sys,tempfile\nfrom pathlib import Path\n"
     source += "\n".join(
@@ -1312,13 +1403,15 @@ def desktop_sync(args):
         )
 
     check_local()
+    print("正在核验远程服务", flush=True)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         try:
             print(json.dumps(vars(args)), file=child.stdin, flush=True)
             require(child.stdout.readline().strip() == "connected", "无法核实远程 SSH Hub")
             print(target, file=child.stdin, flush=True)
             answer = child.stdout.readline().strip()
-            if answer == "ready" and args.apply:
+            switching = answer == "ready" and args.apply
+            if switching:
                 unified = (gemini / "antigravity-unified-session").is_file()
                 path = gemini / (
                     "antigravity-cli/antigravity-oauth-token-unified"
@@ -1335,15 +1428,24 @@ def desktop_sync(args):
                     "本机凭据和当前账号不匹配",
                 )
                 check_local()
+                print("正在写入远程账号", flush=True)
                 print(payload, file=child.stdin, flush=True)
                 answer = child.stdout.readline().strip()
         finally:
             child.stdin.close()
-        require(child.wait() == 0 and answer == "verified", "同步尚未完成")
+        require(answer == "authenticated", "等待远程账号核验")
+        check_local()
+        if switching:
+            print("远程账号已切换", flush=True)
+        if args.verify_window:
+            print("正在核验窗口", flush=True)
+            verify_desktop_window(args.host, target, selection, args.apply, check_local)
+        if args.resume:
+            print("正在核验任务", flush=True)
+        completed = child.stdout.readline().strip()
+        require(child.wait() == 0 and completed == "verified", "同步尚未完成")
     check_local()
     if args.verify_window:
-        verify_desktop_window(args.host, target, selection, args.apply, check_local)
-        check_local()
         print("本机、远程 AGY 服务和 SSH 窗口显示的账号一致")
     else:
         print("本机和远程 AGY 服务账号一致，未检查窗口")
@@ -1409,7 +1511,9 @@ def build_parser() -> argparse.ArgumentParser:
     desktop.add_argument("--user", required=True, help="预期的远程系统用户")
     desktop.add_argument("--home", required=True, help="预期的远程用户主目录")
     desktop.add_argument("--apply", action="store_true", help="向远端发送当前账号的可续期凭据，必要时重启 Hub")
-    desktop.add_argument("--watch", action="store_true", help="前台每 5 秒检查变化，失败重试，每 5 分钟核验账号")
+    desktop.add_argument("--watch", action="store_true", help="每秒检查选择变化，失败重试，每 5 分钟核验账号")
+    desktop.add_argument("--notify", action="store_true", help="监测时发送 macOS 本地通知")
+    desktop.add_argument("--subscriptions-only", action="store_true", help="指定会话只检查单聊和群聊订阅，跳过定时巡检")
     desktop.add_argument("--verify-window", action="store_true", help="检查 SSH 窗口显示的邮箱，配合 --apply 可安全刷新")
     desktop.add_argument("--interrupt", action="store_true", help="允许中断运行中的任务和终端")
     desktop.add_argument("--resume", action="store_true", help="请求原会话继续任务，可能消耗模型额度")

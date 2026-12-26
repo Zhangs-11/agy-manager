@@ -109,7 +109,9 @@ Run on a Mac with Cockpit Tools and AGY Desktop connected to a signed-in Linux R
 agy-manager desktop-sync server-b --hostname linux-b --user alice --home /home/alice
 ```
 
-Add `--apply` to change the remote desktop login when idle, restarting the Hub if needed. Add `--watch` to poll in the foreground every five seconds, retry failures after 30 seconds and recheck every five minutes. Stop with Ctrl+C. Use only one sync tool. With both flags, every future selected login may be sent over SSH stdin. Only use a trusted, dedicated account authorized for all those logins. Remote AGY files and their `.previous` backups contain plaintext renewable credentials readable by that user and root. A shared unified session marker blocks writes.
+Add `--apply` to change the remote desktop login when idle, restarting the Hub if needed. Add `--watch` to check for selection changes every second, retry after four seconds for the first six failures and every 30 seconds thereafter, and recheck every five minutes. Stop with Ctrl+C. Use only one sync tool. With both flags, every future selected login may be sent over SSH stdin. Only use a trusted, dedicated account authorized for all those logins. Remote AGY files and their `.previous` backups contain plaintext renewable credentials readable by that user and root. A shared unified session marker blocks writes.
+
+Use `--watch --notify` for local macOS progress and completion notifications. Three consecutive failures trigger one notification indicating the pending stage. Successful routine checks stay silent. Add `--subscriptions-only` with `--timer-session` when that session tracks direct and group subscriptions without a three-minute schedule.
 
 Add `--verify-window` to check the email in the SSH window's Settings menu. Use the exact SSH alias shown by AGY. The macOS installer checks for `websockets>=15`. This feature requires AGY's existing local debugging interface, connection log and English or Chinese UI. It does not enable a debugging port. If verification fails, the server login may already have changed.
 

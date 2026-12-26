@@ -62,6 +62,8 @@ class AgyManagerIsolatedTests(unittest.TestCase):
             (("--interrupt",), "--interrupt 需要 --apply"),
             (("--apply", "--resume"), "--resume 需要 --interrupt"),
             (("--timer-session", "invalid"), "UUID"),
+            (("--notify",), "--notify 需要 --watch"),
+            (("--subscriptions-only",), "--subscriptions-only 需要 --timer-session"),
         ):
             with self.subTest(flags=flags):
                 result = _run_manager(self.home, *base, *flags)
@@ -83,9 +85,9 @@ class AgyManagerIsolatedTests(unittest.TestCase):
 
         args = build_parser().parse_args([
             "desktop-sync", "localhost", "--hostname", os.uname().nodename,
-            "--user", str(os.getuid()), "--home", str(self.home), "--verify-window", "--watch",
+            "--user", str(os.getuid()), "--home", str(self.home), "--verify-window", "--watch", "--notify",
         ])
-        self.assertTrue(args.verify_window and args.watch)
+        self.assertTrue(args.verify_window and args.watch and args.notify)
         self.assertFalse(args.apply or args.interrupt or args.resume)
 
     def test_window_check_requires_local_desktop_before_ssh(self) -> None:
